@@ -556,12 +556,11 @@ class ExperimentSessions(models.Model):
         if len(u_list) > 0:
             user_list_valid = user_list_valid.filter(id__in=[u['id'] for u in u_list])
         
-        #logger.info(f'getValidUserList_forward_check found {user_list_valid}')
-
-        #check django based constraints
-        user_list_valid = self.getValidUserListDjango(user_list_valid,checkAlreadyIn,testExperiment,testSession,testInstiutionList,printSQL)
-
-        #logger.info(f'getValidUserList_forward_check found {user_list_valid}')
+        # Random selection below needs a mutable list. Keep the constraints in SQL until here.
+        candidates = self.getValidUserListDjango(
+            user_list_valid, checkAlreadyIn, testExperiment, testSession, testInstiutionList, printSQL
+        )
+        user_list_valid = list(candidates.select_related("profile"))
 
         if max_user_count == 0:
             max_user_count = len(user_list_valid)
@@ -582,798 +581,220 @@ class ExperimentSessions(models.Model):
         
         return user_list_valid_clean
 
-    #do django validation of user list
     def getValidUserListDjango(self, u_list, checkAlreadyIn, testExperiment, testSession, testInstiutionList, printSQL):
-
-        logger = logging.getLogger(__name__)
-        
-       
+        """Narrow the candidate User queryset without loading the users between checks."""
+        checks = [
+            (self.getValidUserList_gender,),
+            (self.getValidUserList_sex,),
+            (self.getValidUserList_check_allow_list,),
+            (self.getValidUserList_school_exclude, testExperiment),
+            (self.getValidUserList_school_include, testExperiment),
+            (self.getValidUserList_check_experience, testExperiment),
+            (self.getValidUserList_trait_constraints, testExperiment),
+            (self.getValidUserList_trait_constraints_exclude, testExperiment),
+            (self.getValidUserList_date_time_overlap, testSession),
+            (self.getValidUserList_check_now_show_block,),
+            (self.getValidUserList_check_multi_participations, testSession),
+            (self.getValidUserList_check_institution_experience_exclude, testInstiutionList),
+            (self.getValidUserList_check_institution_experience_include, testInstiutionList),
+            (self.getValidUserList_check_experiment_experience_exclude, testExperiment),
+        ]
         if checkAlreadyIn:
-            u_list = self.getValidUserList_not_already_in_session(u_list)
-            if len(u_list) == 0: return u_list
+            checks.insert(0, (self.getValidUserList_not_already_in_session,))
 
-        u_list = self.getValidUserList_gender(u_list)
-        if len(u_list) == 0: return u_list
+        for check, *args in checks:
+            filtered = check(u_list, *args)
+            # Disabled checks return the same queryset. Only probe after a new filter.
+            if filtered is not u_list and not filtered.exists():
+                return filtered.none()
+            u_list = filtered
 
-        u_list = self.getValidUserList_sex(u_list)
-        if len(u_list) == 0: return u_list
+        # No early exit is needed after the final constraint.
+        return self.getValidUserList_check_experiment_experience_include(u_list, testExperiment)
 
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_allow_list(u_list)
-        if len(u_list) == 0: return u_list
-        
-        #check experience count
-        u_list = self.getValidUserList_school_exclude(u_list, testExperiment)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_school_include(u_list, testExperiment)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_experience(u_list, testExperiment)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_trait_constraints(u_list, testExperiment)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_trait_constraints_exclude(u_list, testExperiment)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_date_time_overlap(u_list, testSession)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_now_show_block(u_list)
-        if len(u_list) == 0: return u_list
-
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_multi_participations(u_list, testSession)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_institution_experience_exclude(u_list, testInstiutionList)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_institution_experience_include(u_list, testInstiutionList)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_experiment_experience_exclude(u_list, testExperiment)
-        if len(u_list) == 0: return u_list
-        
-        #logger.info(f"{u_list}")
-        u_list = self.getValidUserList_check_experiment_experience_include(u_list, testExperiment)
-
-        return u_list
-    
-    #return a valid subset of users who not in excluded schools
     def getValidUserList_school_exclude(self, u_list, testExperiment):
-        logger = logging.getLogger(__name__)
-        logger.info(f"getValidUserList_school_exclude {self.id}")
-        logger.info(f'getValidUserList_school_exclude test experiment: {testExperiment}')
-        #logger.info(f'getValidUserList_school_exclude incoming list: {u_list}')
-
-        start_time = datetime.now()
-
         if not self.recruitment_params.schools_exclude_constraint:
             return u_list
-        
-        #get list of invalid email filters
-        invaild_email_filters = []
 
-        for school in self.recruitment_params.schools_exclude.all():
-            for email_filter in school.email_filter.all():
-                invaild_email_filters.append(email_filter)
-        
-        logger.info(f'getValidUserList_school_exclude email filters: {invaild_email_filters}')
+        filters = main.models.EmailFilters.objects.filter(
+            schools__in=self.recruitment_params.schools_exclude.all()
+        )
+        return u_list.exclude(profile__email_filter__in=filters)
 
-        pk_list = []
-
-        for u in u_list:                
-            pk_list.append(u.id)
-
-        #return list of users that have email filter
-        u_list_updated = User.objects.exclude(profile__email_filter__in=invaild_email_filters) \
-                                     .filter(id__in=pk_list)
-
-        logger.info(f'getValidUserList_school_exclude valid user: {u_list_updated}')
-        logger.info(f'getValidUserList_school_exclude run time: {datetime.now() - start_time}')
-
-        return list(u_list_updated)
-
-    #return a valid subset of users who are in in the desired school
     def getValidUserList_school_include(self, u_list, testExperiment):
-        logger = logging.getLogger(__name__)
-        logger.info(f"getValidUserList_school_include {self.id}")
-        logger.info(f'getValidUserList_school_include test experiment: {testExperiment}')
-        #logger.info(f'getValidUserList_school_include incoming list: {u_list}')
-
-        start_time = datetime.now()
-
         if not self.recruitment_params.schools_include_constraint:
             return u_list
 
-        #get list of email filters
-        vaild_email_filters=[]
+        filters = main.models.EmailFilters.objects.filter(
+            schools__in=self.recruitment_params.schools_include.all()
+        )
+        return u_list.filter(profile__email_filter__in=filters)
 
-        for school in self.recruitment_params.schools_include.all():
-            for email_filter in school.email_filter.all():
-                vaild_email_filters.append(email_filter)
-
-        logger.info(f'getValidUserList_school_include email filters: {vaild_email_filters}')
-
-        pk_list = []
-
-        for u in u_list:                
-            pk_list.append(u.id)
-
-        #return list of users that have email filter
-        u_list_updated = User.objects.filter(profile__email_filter__in=vaild_email_filters) \
-                                     .filter(id__in=pk_list)
-
-        #logger.info(f'getValidUserList_school_include valid user: {u_list_updated}')
-        logger.info(f'getValidUserList_school_include run time: {datetime.now() - start_time}')
-
-        return list(u_list_updated) 
-
-    #return valid subset of users that are not already participating at this date and time
-    def getValidUserList_date_time_overlap(self, u_list, testSession):
-        logger = logging.getLogger(__name__)
-        logger.info(f"getValidUserList_date_time_overlap {self.id}")
-
-        start_time = datetime.now()
-
-        #return u_list
-
-        logger.info(f'getValidUserList_date_time_overlap test session: {testSession}')
-        #logger.info(f'getValidUserList_date_time_overlap incoming list: {u_list}')
-
-        #(StartDate1 <= EndDate2) and (StartDate2 <= EndDate1)
-        #date range constraints for all this session's days that have time enabled
-       
-        # d_query = reduce(or_, ((Q(date__lte = esd.date_end) & \
-        #                         Q(date_end__gte = esd.date)) for esd in self.ESD.filter(enable_time = True)))
-
-        d_query=[]
-
-        for esd in self.ESD.filter(enable_time = True):
-            d_query.append(Q(date__lte = esd.date_end) & Q(date_end__gte = esd.date))
-
-        #session does not have any time enabled days to test
-        if len(d_query) == 0:
-            logger.info("getValidUserList_date_time_overlap no date enabled sessions")
-            return u_list
-        
-        #find overlaping session days with this session's days
-        session_overlap = main.models.ExperimentSessionDays.objects.filter(experiment_session__canceled=False)\
-                                                                    .exclude(experiment_session__id = self.id)\
-                                                                    .filter(enable_time = True)\
-                                                                    .filter(reduce(or_,d_query))
-
-        session_overlap = list(session_overlap)
-
-        #add test session days in
-        if testSession>0:
-            test_session_overlap = main.models.ExperimentSessionDays.objects.filter(experiment_session__id = testSession)\
-                                                                              .exclude(experiment_session__id = self.id)\
-                                                                              .filter(reduce(or_,d_query))\
-                                                                              .filter(enable_time = True)
-
-            test_session_overlap = list(test_session_overlap)
-
-            for i in test_session_overlap:
-                session_overlap.append(i)
-                                                                   
-
-        logger.info(f'getValidUserList_date_time_overlap session: {session_overlap}')
-
-        #find list of users in overlapping sessions who are not eligable
-        user_overlap = main.models.ExperimentSessionDayUsers.objects.filter(experiment_session_day__in = session_overlap)\
-                                                                       .filter(confirmed = True)\
-                                                                       .values_list("user_id",flat=True)
-
-        logger.info(f'getValidUserList_date_time_overlap user overlap: {list(user_overlap)}')
-
-        #remove invalid users from list
-        u_list_updated = []
-
-        for u in u_list:
-            if u.id not in user_overlap:
-                u_list_updated.append(u)
-
-        #logger.info(f'getValidUserList_date_time_overlap valid user: {u_list_updated}')
-        #logger.info(f'getValidUserList_date_time_overlap run time: {datetime.now() - start_time}')
-
-        return u_list_updated
-        
-    #return valid subset of u_list that conforms to include trait constraints
     def getValidUserList_trait_constraints(self, u_list, testExperiment):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_trait_constraints")
+        return self._filter_traits(u_list, include=True)
 
-        start_time = datetime.now()
-
-        constraint_list_traits_ids = self.recruitment_params.trait_constraints.filter(include_if_in_range=True) \
-                                                                              .values_list("trait__id",flat=True)
-
-        logger.info(f'getValidUserList_trait_constraints constraint ids: {constraint_list_traits_ids}')
-        trait_list = main.models.Traits.objects.filter(pk__in = constraint_list_traits_ids)
-        logger.info(f'getValidUserList_trait_constraints trait list: {trait_list}')
-
-        if len(constraint_list_traits_ids) == 0:
-            return u_list
-        else:
-            pk_list = []
-
-            for u in u_list:                
-                pk_list.append(u.id)
-
-            #create dictionary of target traits
-            tc = {}
-            for i in self.recruitment_params.trait_constraints.filter(include_if_in_range=True):
-                tc[i.trait] = {"min_value":i.min_value, "max_value":i.max_value}
-
-            #list to be returned of valid users
-            valid_list_2 = []
-
-            #subject must meet all trait requirments
-            if self.recruitment_params.trait_constraints_require_all:
-                #count list of users that have full trait set
-                valid_list = User.objects.annotate(trait_count =  Count('profile__profile_traits__trait',filter = Q(profile__profile_traits__trait__in=trait_list)))\
-                                         .filter(trait_count = len(trait_list))\
-                                         .filter(pk__in = pk_list)\
-                                         .prefetch_related('profile__profile_traits')
-
-                #create new list of users that have traits within target range
-                for u in valid_list:
-                    valid = True
-
-                    for i in u.profile.profile_traits.filter(trait__in = tc):
-                        temp_tc = tc.get(i.trait)                        
-                        
-                        if i.value < temp_tc["min_value"] or i.value> temp_tc["max_value"]:
-                            valid=False
-                            break    
-
-                    if valid:
-                        valid_list_2.append(u)
-                        
-                # return list(valid_list_2)
-            else:
-                #subject must meet one of the trait requirments 
-
-                #count list of users that have at least one trait in set
-                valid_list = User.objects.annotate(trait_count =  Count('profile__profile_traits__trait',filter = Q(profile__profile_traits__trait__in=trait_list)))\
-                                         .filter(trait_count__gte = 1)\
-                                         .filter(pk__in = pk_list)\
-                                         .prefetch_related('profile__profile_traits')
-
-                for u in valid_list:
-                    valid = False
-
-                    #include if subject has one trait within specifed range
-                    for i in u.profile.profile_traits.filter(trait__in = tc):
-                        temp_tc = tc.get(i.trait)
-
-                        if i.value >= temp_tc["min_value"] and i.value <= temp_tc["max_value"]:
-                            valid=True
-                            break                          
-
-                    if valid:
-                        valid_list_2.append(u)
-
-            logger.info(f'getValidUserList_trait_constraints run time: {datetime.now() - start_time}')
-
-            return list(valid_list_2)    
-
-    #return valid subset of u_list that conforms to exclude trait constraints
     def getValidUserList_trait_constraints_exclude(self, u_list, testExperiment):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_trait_constraints_exclude")
+        return self._filter_traits(u_list, include=False)
 
-        start_time = datetime.now()
+    def _filter_traits(self, users, *, include):
+        constraints = self.recruitment_params.trait_constraints.filter(include_if_in_range=include)
+        ranges = {c.trait_id: (c.min_value, c.max_value) for c in constraints}
+        if not ranges:
+            return users
 
-        constraint_list_traits_ids = self.recruitment_params.trait_constraints.filter(include_if_in_range=False) \
-                                                                              .values_list("trait__id",flat=True)
+        # Match each value against the range for that same trait.
+        in_range = reduce(or_, (Q(trait_id=trait, value__range=bounds)
+                                for trait, bounds in ranges.items()))
+        matches = main.models.profile_trait.objects.filter(in_range).order_by().values("my_profile__user_id")
+        if not include:
+            return users.exclude(pk__in=matches)
 
-        logger.info(f'getValidUserList_trait_constraints constraint ids: {constraint_list_traits_ids}')
-        trait_list = main.models.Traits.objects.filter(pk__in = constraint_list_traits_ids)
-        logger.info(f'getValidUserList_trait_constraints trait list: {trait_list}')
+        if self.recruitment_params.trait_constraints_require_all:
+            matches = matches.alias(matched=Count("trait_id", distinct=True)).filter(matched=len(ranges))
+        return users.filter(pk__in=matches)
 
-        if len(constraint_list_traits_ids) == 0:
-            return u_list
-        else:
-            pk_list = []
-
-            for u in u_list:                
-                pk_list.append(u.id)
-
-            #create dictionary of target traits
-            tc = {}
-            for i in self.recruitment_params.trait_constraints.filter(include_if_in_range=False):
-                tc[i.trait] = {"min_value":i.min_value, "max_value":i.max_value}
-
-            #list to be returned of valid users
-            valid_list_2 = []
-
-            valid_list = User.objects.filter(pk__in = pk_list)\
-                                     .prefetch_related('profile__profile_traits')          
-
-            for u in valid_list:
-                valid = True
-
-                #exclude if subject violates one of the trait exclusions
-                for i in u.profile.profile_traits.filter(trait__in = tc):
-                    temp_tc = tc.get(i.trait)
-
-                    if i.value >= temp_tc["min_value"] and i.value <= temp_tc["max_value"]:
-                        valid=False
-                        break                          
-
-                if valid:
-                    valid_list_2.append(u)
-
-            logger.info(f'getValidUserList_trait_constraints_exclude run time: {datetime.now() - start_time}')
-
-            return list(valid_list_2)
-
-    #return valid subset of users that are not already participating at this date and time
     def getValidUserList_date_time_overlap(self, u_list, testSession):
-        logger = logging.getLogger(__name__)
-        logger.info(f"getValidUserList_date_time_overlap {self.id}")
-
-        start_time = datetime.now()
-
-        #return u_list
-
-        logger.info(f'getValidUserList_date_time_overlap test session: {testSession}')
-
-
-        d_query=[]
-
-        for esd in self.ESD.filter(enable_time = True):
-            d_query.append(Q(date__lte = esd.date_end) & Q(date_end__gte = esd.date))
-
-        #session does not have any time enabled days to test
-        if len(d_query) == 0:
-            logger.info("getValidUserList_date_time_overlap no date enabled sessions")
+        overlaps = [Q(date__lte=day.date_end, date_end__gte=day.date)
+                    for day in self.ESD.filter(enable_time=True)]
+        if not overlaps:
             return u_list
-        
-        #find overlaping session days with this session's days
-        session_overlap = main.models.ExperimentSessionDays.objects.filter(experiment_session__canceled=False)\
-                                                                     .exclude(experiment_session__id = self.id)\
-                                                                     .filter(enable_time = True)\
-                                                                     .filter(reduce(or_,d_query))
 
-        session_overlap = list(session_overlap)
+        active = Q(experiment_session__canceled=False)
+        if testSession > 0:
+            active |= Q(experiment_session_id=testSession)
 
-        #add test session days in
-        if testSession>0:
-            test_session_overlap = main.models.ExperimentSessionDays.objects.filter(experiment_session__id = testSession)\
-                                                                              .exclude(experiment_session__id = self.id)\
-                                                                              .filter(reduce(or_,d_query))\
-                                                                              .filter(enable_time = True)
+        days = main.models.ExperimentSessionDays.objects.filter(
+            active, reduce(or_, overlaps), enable_time=True
+        ).exclude(experiment_session=self)
+        confirmed = main.models.ExperimentSessionDayUsers.objects.filter(
+            experiment_session_day__in=days, confirmed=True
+        )
+        return u_list.exclude(pk__in=confirmed.values("user_id"))
 
-            test_session_overlap = list(test_session_overlap)
-
-            for i in test_session_overlap:
-                session_overlap.append(i)
-                                                                   
-        logger.info(f'getValidUserList_date_time_overlap session: {session_overlap}')
-
-        #find list of users in overlapping sessions who are not eligable
-        user_overlap = main.models.ExperimentSessionDayUsers.objects.filter(experiment_session_day__in = session_overlap)\
-                                                                       .filter(confirmed = True)\
-                                                                       .values_list("user_id",flat=True)
-
-        logger.info(f'getValidUserList_date_time_overlap user overlap: {list(user_overlap)}')
-
-        #remove invalid users from list
-        u_list_updated = []
-
-        for u in u_list:
-            if u.id not in user_overlap:
-                u_list_updated.append(u)
-
-        #logger.info(f'getValidUserList_date_time_overlap valid user: {u_list_updated}')
-        logger.info(f'getValidUserList_date_time_overlap run time: {datetime.now() - start_time}')
-
-        return u_list_updated
-          
-    #check that users have the correct number of past or upcoming experience
     def getValidUserList_check_experience(self, u_list, testExperiment):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_experience")
-
-        start_time = datetime.now()
-
-        if self.recruitment_params.experience_constraint:
-            pk_list = []
-
-            for u in u_list:                
-                pk_list.append(u.id)
-
-            e_min = self.recruitment_params.experience_min
-            e_max = self.recruitment_params.experience_max
-
-            if testExperiment:
-                e_min -=1
-                e_max -=1
-
-            last_date = self.getLastDate()
-
-            #return count of any session day subject attened
-            #or sessions they have confirmed for in the future that have not been canceled
-            valid_list = User.objects.annotate(session_count = Count('ESDU__experiment_session_day__experiment_session__experiment',
-                                                                              distinct=True,
-                                                                              filter = (Q(ESDU__attended = True) | 
-                                                                                        (Q(ESDU__confirmed = True) & 
-                                                                                            Q(ESDU__experiment_session_day__date__gte = datetime.now(pytz.UTC)) &
-                                                                                            Q(ESDU__experiment_session_day__date__lte = last_date) &
-                                                                                            Q(ESDU__experiment_session_day__experiment_session__canceled = False) )) & 
-                                                                                        ~Q(ESDU__experiment_session_day__experiment_session = self) ))\
-                                          .filter(session_count__gte=e_min)\
-                                          .filter(session_count__lte=e_max)\
-                                          .filter(pk__in = pk_list)
-            
-            #valid_user_list = []
-
-            
-            logger.info(f'getValidUserList_check_experience run time: {datetime.now() - start_time}')
-
-            return list(valid_list)
-        else:
+        if not self.recruitment_params.experience_constraint:
             return u_list
 
-    #check that users have  are not no-show blocked
+        minimum = self.recruitment_params.experience_min
+        maximum = self.recruitment_params.experience_max
+        if testExperiment:
+            minimum -= 1
+            maximum -= 1
+
+        upcoming = Q(ESDU__confirmed=True,
+                     ESDU__experiment_session_day__date__gte=datetime.now(pytz.UTC),
+                     ESDU__experiment_session_day__date__lte=self.getLastDate(),
+                     ESDU__experiment_session_day__experiment_session__canceled=False)
+        experience = Count(
+            "ESDU__experiment_session_day__experiment_session__experiment",
+            distinct=True,
+            filter=(Q(ESDU__attended=True) | upcoming) & ~Q(ESDU__experiment_session_day__experiment_session=self),
+        )
+        return u_list.alias(session_count=experience).filter(session_count__range=(minimum, maximum))
+
     def getValidUserList_check_now_show_block(self, u_list):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_now_show_block")
+        return u_list.exclude(pk__in=main.globals.get_now_show_blocks())
 
-        no_show_blocks = main.globals.get_now_show_blocks()
-
-        if len(no_show_blocks) == 0:
-            return u_list
-
-        valid_list=[]
-
-        for u in u_list:
-            if u not in no_show_blocks:
-                valid_list.append(u)
-
-        return valid_list
-    
-    #check that users are on allowed list
     def getValidUserList_check_allow_list(self, u_list):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_allow_list")
-
-        allow_list = self.recruitment_params.allowed_list
-
-        if not allow_list:
+        allowed = self.recruitment_params.allowed_list
+        if not allowed:
             return u_list
+        return u_list.filter(pk__in=allowed)
 
-        if len(allow_list) == 0:
-            return u_list
-
-        valid_list=[]
-
-        for u in u_list:
-            if u.id in allow_list:
-                valid_list.append(u)
-
-        return valid_list
-
-    #check that users have the correct gender
     def getValidUserList_gender(self, u_list):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_gender")
+        return u_list.filter(profile__gender__in=self.recruitment_params.gender.all())
 
-        valid_gender_ids = self.recruitment_params.gender.all().values_list("id", flat=True)
-
-        valid_users_gender_users = User.objects.filter(profile__gender__id__in=valid_gender_ids).values_list("id", flat=True)
-        
-        valid_list=[]
-
-        for u in u_list:
-            if u.id in valid_users_gender_users:
-                valid_list.append(u)
-
-        return valid_list
-
-    #check that users have the correct sex
     def getValidUserList_sex(self, u_list):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_sex")
-
-        valid_sex_ids = self.recruitment_params.sex.all().values_list("id", flat=True)
-
-        if len(valid_sex_ids) == 0:
+        sexes = self.recruitment_params.sex.all()
+        if not sexes.exists():
             return u_list
+        return u_list.filter(profile__sex__in=sexes)
 
-        valid_users_sex_users = User.objects.filter(profile__sex__id__in=valid_sex_ids).values_list("id", flat=True)
-
-        valid_list=[]
-
-        for u in u_list:
-            if u.id in valid_users_sex_users:
-                valid_list.append(u)
-
-        return valid_list
-
-    #check that users are not already in session
     def getValidUserList_not_already_in_session(self, u_list):
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_gender")
+        invited = main.models.ExperimentSessionDayUsers.objects.filter(experiment_session_day__experiment_session=self)
+        return u_list.exclude(pk__in=invited.values("user_id"))
 
-        user_ids_in_session = []
-
-        for i in self.ESD.all():
-            user_ids_in_session += i.ESDU_b.values_list("user__id", flat=True).all()
-        
-        valid_list=[]
-
-        for u in u_list:
-            if u.id not in user_ids_in_session:
-                valid_list.append(u)
-
-        return valid_list
-    
-    #check that user has not already particpated
     def getValidUserList_check_multi_participations(self, u_list, testSession):
-        
         if self.recruitment_params.allow_multiple_participations:
             return u_list
-        
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_multi_participations")
 
-        q1 = Q(attended = True)
-        q2 = (Q(confirmed = True) & 
-              Q(experiment_session_day__date__lte = self.getFirstDate()) & 
-              Q(experiment_session_day__complete = False))
-        # q2 = (Q(confirmed = True) &
-        #       Q(experiment_session_day__date_end__lte = self.getFirstDate()) &
-        #       Q(experiment_session_day__date_end__gte = datetime.now(pytz.UTC)))
-        
-        #list of everyone that has done this experiment.
-        user_ids = main.models.ExperimentSessionDayUsers.objects.filter(experiment_session_day__experiment_session__experiment__id = self.experiment.id)\
-                                                                   .filter(experiment_session_day__experiment_session__canceled = False) \
-                                                                   .exclude(experiment_session_day__experiment_session__id = self.id)\
-                                                                   .filter(user__in = u_list)\
-                                                                   .filter(bumped = False)\
-                                                                   .filter(q1 | q2)\
-                                                                   .values_list("user__id", flat=True)
-        
-        user_ids_test = []
-        if testSession>0:
-            es =  self.experiment.ES.filter(id = testSession).first()
-            if es:
-                if es.getFirstDate() < self.getFirstDate():
-                    user_ids_test = [u.id for u in u_list]
+        first_date = self.getFirstDate()
+        if testSession > 0:
+            earlier = self.experiment.ES.filter(pk=testSession).first()
+            if earlier and earlier.getFirstDate() < first_date:
+                return u_list.none()
 
-        valid_list=[]
+        confirmed = Q(confirmed=True, experiment_session_day__date__lte=first_date,
+                      experiment_session_day__complete=False)
+        participants = main.models.ExperimentSessionDayUsers.objects.filter(
+            Q(attended=True) | confirmed,
+            experiment_session_day__experiment_session__experiment_id=self.experiment_id,
+            experiment_session_day__experiment_session__canceled=False,
+            bumped=False,
+        ).exclude(experiment_session_day__experiment_session=self)
+        return u_list.exclude(pk__in=participants.values("user_id"))
 
-        user_ids = list(user_ids) + user_ids_test
-
-        for u in u_list:
-            if u.id not in user_ids:
-                valid_list.append(u)
-
-        return valid_list
-  
-    #check that user has the correct institution experience
     def getValidUserList_check_institution_experience_exclude(self, u_list, testInstiutionList):
-        
-        #if no institution constraints return list
-        if not self.recruitment_params.institutions_exclude.exists():
-            return u_list
+        params = self.recruitment_params
+        return self._filter_history(
+            u_list, "experiment__institution", params.institutions_exclude,
+            require_all=params.institutions_exclude_all, exclude=True, pending=testInstiutionList,
+        )
 
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_institution_experience_exclude")
-        
-        user_institution_dict = {}
-        exclude_institutions = set(self.recruitment_params.institutions_exclude.values_list("id", flat=True))
-
-        q1 = (Q(attended = True) & Q(experiment_session_day__date_end__lte = self.getFirstDate()))
-        q2 = (Q(confirmed = True) &
-              Q(experiment_session_day__date_end__lte = self.getFirstDate()) &
-              Q(experiment_session_day__date_end__gte = datetime.now(pytz.UTC)))
-
-        #create dictionary with user id and institution id
-        esdu = main.models.ExperimentSessionDayUsers.objects.filter(user__in = u_list)\
-                                                               .exclude(experiment_session_day__experiment_session__id = self.id)\
-                                                               .filter(experiment_session_day__experiment_session__canceled = False) \
-                                                               .filter(bumped = False)\
-                                                               .filter(q1 | q2)\
-                                                               .values('user__id',
-                                                                        'experiment_session_day__experiment_session__experiment__institution__id')\
-                                                               .distinct() 
-        #build dictionary of user and institutions
-        for u in esdu:
-            if u['user__id'] in user_institution_dict:
-                user_institution_dict[u['user__id']].add(u['experiment_session_day__experiment_session__experiment__institution__id'])
-            else:
-                user_institution_dict[u['user__id']] = {u['experiment_session_day__experiment_session__experiment__institution__id']}
-
-        #add in test institutions
-        if len(testInstiutionList) > 0:
-            for u in u_list:
-                if u.id not in user_institution_dict:
-                    user_institution_dict[u.id] = set()
-
-                for i in testInstiutionList:
-                    user_institution_dict[u.id].add(i)
-
-        valid_list_exclude = set([u.id for u in u_list])
-        #check for excluded institutions
-
-        for u in user_institution_dict:
-
-            v = user_institution_dict[u].intersection(exclude_institutions)
-
-            if self.recruitment_params.institutions_exclude_all:
-                if len(v) == len(exclude_institutions):
-                    valid_list_exclude.remove(u)
-            else:
-                if len(v) > 0:
-                    valid_list_exclude.remove(u)
-       
-        return list(User.objects.filter(id__in = valid_list_exclude))
-    
-    #check that user has the correct institution experience
     def getValidUserList_check_institution_experience_include(self, u_list, testInstiutionList):
-        #if no institution constraints return list
-        if not self.recruitment_params.institutions_include.exists():
-            return u_list
-        
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_institution_experience_include")
+        params = self.recruitment_params
+        return self._filter_history(
+            u_list, "experiment__institution", params.institutions_include,
+            require_all=params.institutions_include_all, exclude=False,
+        )
 
-        #create dictionary with user id and institution id
-        esdu = main.models.ExperimentSessionDayUsers.objects.filter(user__in = u_list)\
-                                                               .exclude(experiment_session_day__experiment_session__id = self.id)\
-                                                               .filter(experiment_session_day__experiment_session__canceled = False) \
-                                                               .filter(bumped = False)\
-                                                               .filter(attended = True)\
-                                                               .filter(experiment_session_day__date_end__lte = self.getFirstDate())\
-                                                               .values('user__id',
-                                                                       'experiment_session_day__experiment_session__experiment__institution__id')\
-                                                               .distinct() 
-        #build dictionary of user and institutions
-        user_institution_dict = {}
-        for u in esdu:
-            if u['user__id'] in user_institution_dict:
-                user_institution_dict[u['user__id']].add(u['experiment_session_day__experiment_session__experiment__institution__id'])
-            else:
-                user_institution_dict[u['user__id']] = {u['experiment_session_day__experiment_session__experiment__institution__id']}
-
-        valid_list_include = set()
-        #check for included institutions
-        include_institutions = set(self.recruitment_params.institutions_include.values_list("id", flat=True))
-
-        for u in user_institution_dict:
-
-            v = user_institution_dict[u].intersection(include_institutions)
-
-            if self.recruitment_params.institutions_include_all:
-                if len(v) == len(include_institutions):
-                    valid_list_include.add(u)
-            else:
-                if len(v) > 0:
-                    valid_list_include.add(u)
-
-
-        return list(User.objects.filter(id__in = valid_list_include))
-
-    #check that user has the correct experiment experience
     def getValidUserList_check_experiment_experience_exclude(self, u_list, testExperiment):
-        #if no experiments_exclude constraints return list
-        if not self.recruitment_params.experiments_exclude.exists():
-            return u_list
-        
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_experiment_experience_exclude")
+        params = self.recruitment_params
+        return self._filter_history(
+            u_list, "experiment", params.experiments_exclude,
+            require_all=params.experiments_exclude_all, exclude=True,
+            pending=[testExperiment] if testExperiment > 0 else [],
+        )
 
-        user_experiment_dict = {}
-        exclude_experiments = set(self.recruitment_params.experiments_exclude.values_list("id", flat=True))
-
-        q1 = (Q(attended = True) & Q(experiment_session_day__date_end__lte = self.getFirstDate()))
-        q2 = (Q(confirmed = True) &
-              Q(experiment_session_day__date_end__lte = self.getFirstDate()) &
-              Q(experiment_session_day__date_end__gte = datetime.now(pytz.UTC)))
-
-        #create dictionary with user id and experiment id
-        esdu = main.models.ExperimentSessionDayUsers.objects.filter(user__in = u_list)\
-                                                            .exclude(experiment_session_day__experiment_session__id = self.id)\
-                                                            .filter(experiment_session_day__experiment_session__canceled = False) \
-                                                            .filter(bumped = False)\
-                                                            .filter(q1 | q2)\
-                                                            .values('user__id',
-                                                                    'experiment_session_day__experiment_session__experiment__id')\
-                                                            .distinct()\
-        #build dictionary of user and experiments
-        
-        for u in esdu:
-            if u['user__id'] in user_experiment_dict:
-                user_experiment_dict[u['user__id']].add(u['experiment_session_day__experiment_session__experiment__id'])
-            else:
-                user_experiment_dict[u['user__id']] = {u['experiment_session_day__experiment_session__experiment__id']}
-
-        #add in test experiment
-        if testExperiment > 0:
-            for u in u_list:
-                if u.id not in user_experiment_dict:
-                    user_experiment_dict[u.id] = set()
-
-                user_experiment_dict[u.id].add(testExperiment)
-
-        valid_list_exclude = set([u.id for u in u_list])
-        #check for excluded experiments
-
-        for u in user_experiment_dict:
-
-            v = user_experiment_dict[u].intersection(exclude_experiments)
-
-            if self.recruitment_params.experiments_exclude_all:
-                if len(v) == len(exclude_experiments):
-                    valid_list_exclude.remove(u)
-            else:
-                if len(v) > 0:
-                    valid_list_exclude.remove(u)
-       
-        return list(User.objects.filter(id__in = valid_list_exclude))
-
-    #check that user has the correct experiment experience
     def getValidUserList_check_experiment_experience_include(self, u_list, testExperiment):
-        
-        #if no experiments_include constraints return list
-        if not self.recruitment_params.experiments_include.exists():
-            return u_list
-        
-        logger = logging.getLogger(__name__)
-        logger.info("getValidUserList_check_experiment_experience_include")
+        params = self.recruitment_params
+        return self._filter_history(
+            u_list, "experiment", params.experiments_include,
+            require_all=params.experiments_include_all, exclude=False,
+        )
 
-        #create dictionary with user id and experiment id
-        esdu = main.models.ExperimentSessionDayUsers.objects.filter(user__in = u_list)\
-                                                               .exclude(experiment_session_day__experiment_session__id = self.id)\
-                                                               .filter(experiment_session_day__experiment_session__canceled = False) \
-                                                               .filter(bumped = False)\
-                                                               .filter(attended = True)\
-                                                               .filter(experiment_session_day__date_end__lte = self.getFirstDate())\
-                                                               .values('user__id',
-                                                                       'experiment_session_day__experiment_session__experiment__id')\
-                                                               .distinct() 
-        #build dictionary of user and experiments
-        user_experiment_dict = {}
-        for u in esdu:
-            if u['user__id'] in user_experiment_dict:
-                user_experiment_dict[u['user__id']].add(u['experiment_session_day__experiment_session__experiment__id'])
-            else:
-                user_experiment_dict[u['user__id']] = {u['experiment_session_day__experiment_session__experiment__id']}
+    def _filter_history(self, users, relation, targets, *, require_all, exclude, pending=()):
+        """Filter by any or all of the specified experiments or institutions."""
+        required = set(targets.values_list("pk", flat=True))
+        if not required:
+            return users
 
-        valid_list_include = set()
-        #check for included experiments
-        include_experiments = set(self.recruitment_params.experiments_include.values_list("id", flat=True))
+        participation = Q(attended=True)
+        if exclude:
+            # The proposed booking counts for every candidate, only for exclusions.
+            proposed = required.intersection(pending)
+            if proposed:
+                required -= proposed
+                if not require_all or not required:
+                    return users.none()
 
-        for u in user_experiment_dict:
+            participation |= Q(confirmed=True, experiment_session_day__date_end__gte=datetime.now(pytz.UTC))
 
-            v = user_experiment_dict[u].intersection(include_experiments)
+        field = "experiment_session_day__experiment_session__" + relation
+        matches = main.models.ExperimentSessionDayUsers.objects.filter(
+            participation,
+            bumped=False,
+            experiment_session_day__date_end__lte=self.getFirstDate(),
+            experiment_session_day__experiment_session__canceled=False,
+            **{field + "__in": required},
+        ).exclude(experiment_session_day__experiment_session=self).values("user_id")
 
-            if self.recruitment_params.experiments_include_all:
-                if len(v) == len(include_experiments):
-                    valid_list_include.add(u)
-            else:
-                if len(v) > 0:
-                    valid_list_include.add(u)
+        if require_all:
+            matches = matches.alias(matched=Count(field, distinct=True)).filter(matched=len(required))
+        if exclude:
+            return users.exclude(pk__in=matches)
+        return users.filter(pk__in=matches)
 
-        return list(User.objects.filter(id__in = valid_list_include))
-        
     #return true if all session days are complete
     def getComplete(self):
         esd_not_complete = self.ESD.filter(complete = False)

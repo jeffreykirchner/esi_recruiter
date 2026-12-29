@@ -12,9 +12,10 @@ from main.views.subject.subject_home import acceptInvitation,cancelAcceptInvitat
 from main.views.staff.experiment_session_run_view import attendSubject,bumpSubject,noShowSubject,completeSession
 
 from datetime import datetime, timedelta
+from unittest.mock import patch
 import pytz
 import logging
-from django.db.models import Q, F
+from django.db.models import Q, F, QuerySet
 import json
 import sys
 
@@ -515,6 +516,59 @@ class recruitTestCase(TestCase):
         self.assertEqual(r['status'],"success")
     
         #subject g0 is unassinged
+
+    def testRecruitmentKeepsCandidateQuerySet(self):
+        """Only the uninvited candidate survives, and the result can still be filtered."""
+        session = self.e1.ES.first()
+        available, confirmed, invited = self.user_list[:3]
+        candidates = User.objects.filter(pk__in=[available.pk, confirmed.pk, invited.pk])
+
+        with patch.object(User, "from_db", wraps=User.from_db) as load_user:
+            eligible = session.getValidUserListDjango(candidates, True, 0, 0, [], False)
+        load_user.assert_not_called()
+        self.assertIsInstance(eligible, QuerySet)
+        self.assertQuerySetEqual(eligible, [available])
+        self.assertFalse(eligible.exclude(pk=available.pk).exists())
+
+    def testRecruitmentReturnsEmptyQuerySetWhenEveryoneIsInvited(self):
+        session = self.e1.ES.first()
+        candidates = User.objects.filter(pk=self.user_list[1].pk)
+
+        eligible = session.getValidUserListDjango(candidates, True, 0, 0, [], False)
+
+        self.assertIsInstance(eligible, QuerySet)
+        with self.assertNumQueries(0):
+            self.assertFalse(eligible.exists())
+
+    def testFutureConstraintsPassOnlyTheCurrentUserAsAQuerySet(self):
+        session = self.e1.ES.first()
+        user = self.user_list[3]  # Confirmed for a later session of e2.
+        institutions = self.e1.institution.values_list("pk", flat=True)
+        session_type = type(session)
+        with patch.object(session_type, "getValidUserListDjango", autospec=True,
+                          side_effect=session_type.getValidUserListDjango) as validate:
+            user.profile.check_for_future_constraints(
+                session, session.getFirstDate(), institutions, self.e1.pk
+            )
+
+        validate.assert_called_once()
+        candidates = validate.call_args.args[1]
+        self.assertIsInstance(candidates, QuerySet)
+        self.assertQuerySetEqual(candidates, [user])
+
+    def testPendingInstitutionCombinesWithConfirmedHistory(self):
+        """Only the user already confirmed for 'one' would have both institutions."""
+        session = self.e2.ES.first()
+        params = session.recruitment_params
+        params.institutions_exclude.set(Institutions.objects.filter(name__in=["one", "two"]))
+        params.institutions_exclude_all = True
+        available, confirmed = self.user_list[:2]
+        candidates = User.objects.filter(pk__in=[available.pk, confirmed.pk])
+        pending = [Institutions.objects.get(name="two").pk]
+
+        eligible = session.getValidUserListDjango(candidates, False, 0, 0, pending, False)
+
+        self.assertQuerySetEqual(eligible, [available])
 
     #constraint disabled
     def testExperienceCountOff(self):
